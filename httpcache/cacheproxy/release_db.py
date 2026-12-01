@@ -60,12 +60,47 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at      REAL NOT NULL,
     state           TEXT NOT NULL            -- open | closed | expired
 );
+-- Batched deployment plans (see cacheproxy/deploy.py). Plans pin one version
+-- seq and retain its bodies through ordinary body_refs rows of kind 'plan'.
+CREATE TABLE IF NOT EXISTS deploy_plans (
+    plan_id                 TEXT PRIMARY KEY,
+    seq                     INTEGER NOT NULL,  -- version pinned at creation
+    batches_json            TEXT NOT NULL,     -- [[device_id, ...], ...]
+    max_concurrent          INTEGER NOT NULL,
+    download_permit_seconds REAL NOT NULL,
+    state           TEXT NOT NULL,   -- active | stopping | succeeded | failed
+    current_batch   INTEGER NOT NULL,
+    stop_reason     TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    finished_at     REAL
+);
+CREATE TABLE IF NOT EXISTS deploy_jobs (
+    job_id           TEXT PRIMARY KEY,
+    plan_id          TEXT NOT NULL,
+    device_id        TEXT NOT NULL,
+    batch_index      INTEGER NOT NULL,
+    request_id       TEXT NOT NULL UNIQUE,  -- claim idempotency key
+    state            TEXT NOT NULL,
+        -- leased | permitted | succeeded | failed | expired | aborted
+    download_deadline REAL NOT NULL,
+    outcome          TEXT,                  -- success | failure once reported
+    outcome_detail   TEXT,
+    created_at       REAL NOT NULL,
+    updated_at       REAL NOT NULL,
+    permitted_at     REAL,
+    finished_at      REAL
+);
 CREATE INDEX IF NOT EXISTS idx_versions_current
     ON versions (superseded_at);
 CREATE INDEX IF NOT EXISTS idx_files_release
     ON release_files (release_id);
 CREATE INDEX IF NOT EXISTS idx_body_refs ON body_refs (sha256);
 CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions (state, expires_at);
+CREATE INDEX IF NOT EXISTS idx_deploy_jobs_plan_state
+    ON deploy_jobs (plan_id, state);
+CREATE INDEX IF NOT EXISTS idx_deploy_jobs_device
+    ON deploy_jobs (plan_id, device_id);
 """
 
 
@@ -97,6 +132,39 @@ class SessionRow:
     last_used_at: float
     expires_at: float
     state: str
+
+
+@dataclass(frozen=True)
+class DeployPlanRow:
+    plan_id: str
+    seq: int
+    batches_json: str
+    max_concurrent: int
+    download_permit_seconds: float
+    state: str  # active | stopping | succeeded | failed
+    current_batch: int
+    stop_reason: str | None
+    created_at: float
+    updated_at: float
+    finished_at: float | None
+
+
+@dataclass(frozen=True)
+class DeployJobRow:
+    job_id: str
+    plan_id: str
+    device_id: str
+    batch_index: int
+    request_id: str
+    # leased | permitted | succeeded | failed | expired | aborted
+    state: str
+    download_deadline: float
+    outcome: str | None
+    outcome_detail: str | None
+    created_at: float
+    updated_at: float
+    permitted_at: float | None
+    finished_at: float | None
 
 
 class ReleaseDatabase:
@@ -386,6 +454,251 @@ class ReleaseDatabase:
             (now,),
         )
         return cur.rowcount
+
+    # ======================================================= deploy plans
+    def insert_deploy_plan(
+        self,
+        plan_id: str,
+        seq: int,
+        batches_json: str,
+        max_concurrent: int,
+        download_permit_seconds: float,
+        now: float,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO deploy_plans(plan_id, seq, batches_json, "
+            "max_concurrent, download_permit_seconds, state, current_batch, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?)",
+            (
+                plan_id,
+                seq,
+                batches_json,
+                max_concurrent,
+                download_permit_seconds,
+                now,
+                now,
+            ),
+        )
+
+    def get_deploy_plan(self, plan_id: str) -> DeployPlanRow | None:
+        row = self._conn.execute(
+            "SELECT * FROM deploy_plans WHERE plan_id = ?", (plan_id,)
+        ).fetchone()
+        return self._deploy_plan(row) if row else None
+
+    def list_deploy_plans(self) -> list[DeployPlanRow]:
+        rows = self._conn.execute(
+            "SELECT * FROM deploy_plans ORDER BY created_at, plan_id"
+        ).fetchall()
+        return [self._deploy_plan(r) for r in rows]
+
+    def running_deploy_plan_id(self) -> str | None:
+        """A plan that still blocks new plans: issuing jobs or settling."""
+        row = self._conn.execute(
+            "SELECT plan_id FROM deploy_plans "
+            "WHERE state IN ('active', 'stopping') "
+            "ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        return row["plan_id"] if row else None
+
+    @staticmethod
+    def _deploy_plan(row: sqlite3.Row) -> DeployPlanRow:
+        return DeployPlanRow(
+            plan_id=row["plan_id"],
+            seq=row["seq"],
+            batches_json=row["batches_json"],
+            max_concurrent=row["max_concurrent"],
+            download_permit_seconds=row["download_permit_seconds"],
+            state=row["state"],
+            current_batch=row["current_batch"],
+            stop_reason=row["stop_reason"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def advance_deploy_plan(
+        self, plan_id: str, current_batch: int, now: float
+    ) -> None:
+        self._conn.execute(
+            "UPDATE deploy_plans SET current_batch=?, updated_at=? "
+            "WHERE plan_id=?",
+            (current_batch, now, plan_id),
+        )
+
+    def stop_deploy_plan(self, plan_id: str, reason: str, now: float) -> None:
+        """Record the first install failure: the plan stops issuing jobs."""
+        self._conn.execute(
+            "UPDATE deploy_plans SET state='stopping', stop_reason=?, "
+            "updated_at=? WHERE plan_id=?",
+            (reason, now, plan_id),
+        )
+
+    def settle_deploy_plan_failed(self, plan_id: str, now: float) -> None:
+        """All permitted jobs reported; the stopped plan is fully settled."""
+        self._conn.execute(
+            "UPDATE deploy_plans SET state='failed', finished_at=?, "
+            "updated_at=? WHERE plan_id=?",
+            (now, now, plan_id),
+        )
+
+    def succeed_deploy_plan(self, plan_id: str, now: float) -> None:
+        self._conn.execute(
+            "UPDATE deploy_plans SET state='succeeded', finished_at=?, "
+            "updated_at=? WHERE plan_id=?",
+            (now, now, plan_id),
+        )
+
+    # ========================================================= deploy jobs
+    def insert_deploy_job(
+        self,
+        job_id: str,
+        plan_id: str,
+        device_id: str,
+        batch_index: int,
+        request_id: str,
+        download_deadline: float,
+        now: float,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO deploy_jobs(job_id, plan_id, device_id, "
+            "batch_index, request_id, state, download_deadline, created_at, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, 'leased', ?, ?, ?)",
+            (
+                job_id,
+                plan_id,
+                device_id,
+                batch_index,
+                request_id,
+                download_deadline,
+                now,
+                now,
+            ),
+        )
+
+    def get_deploy_job(self, job_id: str) -> DeployJobRow | None:
+        row = self._conn.execute(
+            "SELECT * FROM deploy_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        return self._deploy_job(row) if row else None
+
+    def get_deploy_job_by_request(
+        self, request_id: str
+    ) -> DeployJobRow | None:
+        row = self._conn.execute(
+            "SELECT * FROM deploy_jobs WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        return self._deploy_job(row) if row else None
+
+    @staticmethod
+    def _deploy_job(row: sqlite3.Row) -> DeployJobRow:
+        return DeployJobRow(
+            job_id=row["job_id"],
+            plan_id=row["plan_id"],
+            device_id=row["device_id"],
+            batch_index=row["batch_index"],
+            request_id=row["request_id"],
+            state=row["state"],
+            download_deadline=row["download_deadline"],
+            outcome=row["outcome"],
+            outcome_detail=row["outcome_detail"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            permitted_at=row["permitted_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def permit_deploy_job(self, job_id: str, now: float) -> None:
+        self._conn.execute(
+            "UPDATE deploy_jobs SET state='permitted', permitted_at=?, "
+            "updated_at=? WHERE job_id=? AND state='leased'",
+            (now, now, job_id),
+        )
+
+    def finish_deploy_job(
+        self,
+        job_id: str,
+        state: str,
+        outcome: str,
+        detail: str | None,
+        now: float,
+    ) -> None:
+        self._conn.execute(
+            "UPDATE deploy_jobs SET state=?, outcome=?, outcome_detail=?, "
+            "finished_at=?, updated_at=? WHERE job_id=?",
+            (state, outcome, detail, now, now, job_id),
+        )
+
+    def abort_leased_deploy_jobs(self, plan_id: str, now: float) -> int:
+        """Plan stopped: leased (never permitted) jobs can no longer run."""
+        cur = self._conn.execute(
+            "UPDATE deploy_jobs SET state='aborted', updated_at=? "
+            "WHERE plan_id=? AND state='leased'",
+            (now, plan_id),
+        )
+        return cur.rowcount
+
+    def expire_due_deploy_jobs(self, now: float) -> int:
+        """Release the concurrency slot of leased jobs past their deadline."""
+        cur = self._conn.execute(
+            "UPDATE deploy_jobs SET state='expired', updated_at=? "
+            "WHERE state='leased' AND download_deadline <= ?",
+            (now, now),
+        )
+        return cur.rowcount
+
+    def count_active_deploy_jobs(self, plan_id: str) -> int:
+        """Concurrency slots in use: leased (unexpired) plus permitted."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM deploy_jobs "
+            "WHERE plan_id=? AND state IN ('leased', 'permitted')",
+            (plan_id,),
+        ).fetchone()
+        return int(row["n"])
+
+    def count_permitted_deploy_jobs(self, plan_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM deploy_jobs "
+            "WHERE plan_id=? AND state='permitted'",
+            (plan_id,),
+        ).fetchone()
+        return int(row["n"])
+
+    def active_deploy_job_for_device(
+        self, plan_id: str, device_id: str
+    ) -> DeployJobRow | None:
+        row = self._conn.execute(
+            "SELECT * FROM deploy_jobs WHERE plan_id=? AND device_id=? "
+            "AND state IN ('leased', 'permitted') LIMIT 1",
+            (plan_id, device_id),
+        ).fetchone()
+        return self._deploy_job(row) if row else None
+
+    def device_has_success(self, plan_id: str, device_id: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM deploy_jobs WHERE plan_id=? AND device_id=? "
+                "AND state='succeeded' LIMIT 1",
+                (plan_id, device_id),
+            ).fetchone()
+            is not None
+        )
+
+    def succeeded_devices(self, plan_id: str) -> set[str]:
+        rows = self._conn.execute(
+            "SELECT DISTINCT device_id FROM deploy_jobs "
+            "WHERE plan_id=? AND state='succeeded'",
+            (plan_id,),
+        ).fetchall()
+        return {r["device_id"] for r in rows}
+
+    def jobs_for_plan(self, plan_id: str) -> list[DeployJobRow]:
+        rows = self._conn.execute(
+            "SELECT * FROM deploy_jobs WHERE plan_id=? ORDER BY rowid",
+            (plan_id,),
+        ).fetchall()
+        return [self._deploy_job(r) for r in rows]
 
     # ======================================================= reclamation
     def prune_unreferenced_blobs(self, storage) -> list[str]:

@@ -31,6 +31,8 @@ from .coordinator import (
     Handle,
 )
 from .database import Database, Entry
+from .deploy import DeployManager
+from .deploy_routes import router as deploy_router
 from .egress import EgressScheduler
 from .http_utils import normalize_lang_key
 from .release import ReleaseManager
@@ -97,12 +99,17 @@ class CacheState:
         # Offline release channel: separate storage namespace, separate DB,
         # its own body budget. Ordinary cache paths never touch it.
         self.release_manager = ReleaseManager(self.settings, self.scheduler)
+        # Batched deployment plans on top of the release channel: same
+        # storage/DB namespace, same body budget, same egress class.
+        self.deploy_manager = DeployManager(self.settings, self.scheduler)
 
 
 state = CacheState()
 app = FastAPI(title="Shared HTTP Cache Proxy")
 app.state.release_manager = state.release_manager
+app.state.deploy_manager = state.deploy_manager
 app.include_router(release_router)
+app.include_router(deploy_router)
 
 
 def _cache_stream(inner):
@@ -122,12 +129,14 @@ def _cache_stream(inner):
 async def _startup() -> None:
     await state.coordinator.start()
     await state.release_manager.start()
+    await state.deploy_manager.start()
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
     await state.coordinator.stop()
     await state.release_manager.stop()
+    await state.deploy_manager.stop()
     await state.client.aclose()
 
 

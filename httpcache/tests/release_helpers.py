@@ -152,6 +152,69 @@ def quota(port: int) -> dict:
     ).json()
 
 
+# ---------------------------------------------------------- deployment plans
+def create_plan(port: int, payload: dict) -> httpx.Response:
+    return httpx.post(
+        f"http://127.0.0.1:{port}/deploy/plans", json=payload, timeout=15
+    )
+
+
+def get_plan(port: int, plan_id: str) -> httpx.Response:
+    return httpx.get(
+        f"http://127.0.0.1:{port}/deploy/plans/{plan_id}", timeout=15
+    )
+
+
+def list_plans(port: int) -> httpx.Response:
+    return httpx.get(f"http://127.0.0.1:{port}/deploy/plans", timeout=15)
+
+
+def claim(
+    port: int, plan_id: str, device_id: str, request_id: str
+) -> httpx.Response:
+    return httpx.post(
+        f"http://127.0.0.1:{port}/deploy/plans/{plan_id}/claims",
+        json={"device_id": device_id, "request_id": request_id},
+        timeout=15,
+    )
+
+
+def job_pickup(
+    port: int,
+    job_id: str,
+    name: str,
+    *,
+    range_header: str | None = None,
+    timeout: float = 30,
+) -> httpx.Response:
+    headers = {"Range": range_header} if range_header else {}
+    return httpx.get(
+        f"http://127.0.0.1:{port}/deploy/jobs/{job_id}/files/{name}",
+        headers=headers,
+        timeout=timeout,
+    )
+
+
+def install_permit(port: int, job_id: str) -> httpx.Response:
+    return httpx.post(
+        f"http://127.0.0.1:{port}/deploy/jobs/{job_id}/install-permit",
+        timeout=15,
+    )
+
+
+def report_result(
+    port: int, job_id: str, outcome: str, detail: str | None = None
+) -> httpx.Response:
+    payload: dict = {"outcome": outcome}
+    if detail is not None:
+        payload["detail"] = detail
+    return httpx.post(
+        f"http://127.0.0.1:{port}/deploy/jobs/{job_id}/result",
+        json=payload,
+        timeout=15,
+    )
+
+
 # ------------------------------------------------------------- origin setup
 def configure_origin_file(
     origin_port: int, origin_path: str, body: bytes, etag: str = '"x"'

@@ -211,6 +211,140 @@ refs/<sha256>/*.ref    per-blob reader refs (block GC during a download)
 refs/dl/*.ref          per-process in-flight download markers
 ```
 
+# Batched deployment plans
+
+The deployment channel (`/deploy/...`) rolls the **version that is live at
+plan creation** out to a fleet in ordered batches: the machine room proves
+the build on a small first batch, then lets the same version flow to the
+remaining devices. It reuses the release channel's storage, body budget and
+egress class; ordinary cache traffic and ordinary install sessions are
+unaffected.
+
+## Concepts and guarantees
+
+* A **plan** names an ordered list of device batches, a concurrency limit
+  (`max_concurrent`) and a download-permit duration
+  (`download_permit_seconds`). It pins the release version live at creation:
+  a later publish never changes what the plan's devices install, even if no
+  download permit was issued before the switch. A device id may appear in
+  exactly one batch. One plan runs at a time; a plan id is never reused.
+* A device **claims** its job with a unique `request_id` and receives a
+  `job_id`, the download deadline and the pinned manifest. Re-sending the
+  same `request_id` (to any web process of the deployment) returns the
+  original job and its *current* state — this is how a device recovers from
+  lost responses, dead web processes and restarts. After the download
+  permit expires, the device re-claims with a **new** `request_id` and gets
+  a new job id.
+* A claimed (**leased**) job occupies one concurrency slot until its
+  download deadline; then the slot frees automatically. File pickups are
+  served from local release storage only (the origin may be disconnected),
+  support `Range` for resumable downloads, and are paced by the shared
+  release-class egress budget (one scheduling slot per job).
+* Before the deadline, the device downloads every file and then requests
+  the **install permit**; only then may it modify itself. The grant is
+  recorded before the response is sent, so re-requesting it always returns
+  the original decision. A permitted job holds its slot until the device
+  reports success or failure — however long that takes. No new pickups are
+  served once the permit is granted.
+* The next batch opens only when **every** device of the current batch
+  reported success. The first **failure** stops the plan: no new claims,
+  pickups or permits; leased jobs are aborted, already-permitted devices
+  may still report. When the last permitted job reports, the plan is
+  settled (`failed`) and a new plan may be created. When the final batch
+  completes, the plan is `succeeded`.
+* Results are idempotent per job: re-reporting the recorded outcome returns
+  the original decision even after the plan ended; a contradicting outcome
+  is rejected with `409`. Late requests on expired/aborted jobs (pickups,
+  permit requests, result reports) are rejected with `410` and neither
+  occupy slots nor advance batches.
+* While a plan is active, every body of its pinned version is retained and
+  charged against the release body budget (identical content once). When
+  the plan finishes, the retention is dropped: downloads already in flight
+  read to completion on their reader refs, and bodies with no remaining
+  dependency are garbage collected, releasing the budget.
+
+## HTTP API
+
+| Method & path | Purpose |
+| --- | --- |
+| `POST /deploy/plans` | Create a plan pinned to the live version. |
+| `GET  /deploy/plans` | List plans (id, state, current batch, stop reason). |
+| `GET  /deploy/plans/{plan_id}` | Target version, current batch, per-device progress, stop reason. |
+| `POST /deploy/plans/{plan_id}/claims` | Device claims its current-batch job (`device_id` + `request_id`). |
+| `GET  /deploy/jobs/{job_id}/files/{name}` | Download a manifest file (supports `Range`). |
+| `POST /deploy/jobs/{job_id}/install-permit` | Request the install permit before the download deadline. |
+| `POST /deploy/jobs/{job_id}/result` | Report `{"outcome": "success"\|"failure"}` for a permitted job. |
+
+### Create a plan
+
+```bash
+curl -sS -XPOST http://127.0.0.1:8080/deploy/plans -H 'Content-Type: application/json' -d '{
+  "plan_id": "plan-2026-01",
+  "batches": [["dev-01", "dev-02"], ["dev-03", "dev-04", "dev-05"]],
+  "max_concurrent": 2,
+  "download_permit_seconds": 600
+}'
+# 201 -> {"plan_id":"plan-2026-01","seq":3,"state":"active","current_batch":0,
+#         "devices":[{"device_id":"dev-01","batch_index":0,"status":"pending",...},...], ...}
+```
+
+Status codes: `201` created; `409` plan id already used / another plan still
+active or settling / no live release version; `422` malformed payload
+(includes a device appearing in more than one batch).
+
+### Device flow (works with the origin disconnected)
+
+```bash
+# 1. claim (idempotent on request_id; 201 new job, 200 replayed)
+curl -sS -XPOST http://127.0.0.1:8080/deploy/plans/plan-2026-01/claims \
+  -H 'Content-Type: application/json' \
+  -d '{"device_id": "dev-01", "request_id": "dev-01-claim-0001"}'
+# -> {"job_id":"9f...","state":"leased","download_deadline":...,"manifest":[...]}
+
+# 2. download every manifest file before the deadline; Range resumes
+curl -sS http://127.0.0.1:8080/deploy/jobs/9f.../files/app.bin \
+     -H 'Range: bytes=0-1048575' -o part1
+
+# 3. request the install permit once all files are staged
+curl -sS -XPOST http://127.0.0.1:8080/deploy/jobs/9f.../install-permit
+# -> {"state":"permitted","install_permit":"granted",...}
+
+# 4. install locally, then report
+curl -sS -XPOST http://127.0.0.1:8080/deploy/jobs/9f.../result \
+  -H 'Content-Type: application/json' -d '{"outcome":"success"}'
+```
+
+Claim status codes: `201` new job, `200` idempotent replay (check `state` —
+`expired` means re-claim with a new `request_id`), `403` device not in the
+plan, `404` unknown plan, `409` plan not active / wrong batch / device busy
+or already done, `429` concurrency limit reached (retry later).
+
+Permit/result status codes: `200` granted/recorded (idempotent replays
+included), `404` unknown job, `410` the job expired or was aborted (late
+request), `409` result reported without a permit or contradicting the
+recorded outcome, `422` invalid outcome.
+
+### Operator queries
+
+```bash
+curl -sS http://127.0.0.1:8080/deploy/plans/plan-2026-01
+# {"seq":3,"state":"active","current_batch":0,"active_slots":2,
+#  "stop_reason":null,
+#  "devices":[{"device_id":"dev-01","status":"permitted","job":{...}},...]}
+```
+
+`state` is `active` (issuing jobs), `stopping` (a failure was reported;
+already-permitted devices may still report), `failed` (settled) or
+`succeeded`. `stop_reason` names the device/job and detail of the first
+failure. Per-device `status` is `pending`, `leased`, `permitted`,
+`succeeded`, `failed`, `expired` or `aborted`.
+
+`tests/test_deploy.py` exercises the whole feature over real processes,
+including the two required demonstrations: two web processes sharing one
+directory recovering the same install job (claim replay, permit recovery,
+SIGKILL and full restart), and a release switch followed by an install
+failure (later batches refused while an in-flight download completes).
+
 # Shared egress scheduling
 
 The cache channel and the offline install channel usually share one
