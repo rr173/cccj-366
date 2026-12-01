@@ -15,6 +15,9 @@ Stale content is never served as a fallback: origin failure yields 502.
 """
 from __future__ import annotations
 
+import asyncio
+import uuid
+
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -28,6 +31,7 @@ from .coordinator import (
     Handle,
 )
 from .database import Database, Entry
+from .egress import EgressScheduler
 from .http_utils import normalize_lang_key
 from .release import ReleaseManager
 from .release_routes import router as release_router
@@ -86,15 +90,32 @@ class CacheState:
         self.coordinator = Coordinator(
             self.settings, self.storage, self.database, self.client
         )
+        # Shared egress scheduler: one link budget for every web process
+        # serving this cache directory. Disabled means zero overhead and
+        # the original streaming behaviour.
+        self.scheduler = EgressScheduler(self.settings)
         # Offline release channel: separate storage namespace, separate DB,
         # its own body budget. Ordinary cache paths never touch it.
-        self.release_manager = ReleaseManager(self.settings)
+        self.release_manager = ReleaseManager(self.settings, self.scheduler)
 
 
 state = CacheState()
 app = FastAPI(title="Shared HTTP Cache Proxy")
 app.state.release_manager = state.release_manager
 app.include_router(release_router)
+
+
+def _cache_stream(inner):
+    """Pace a cache-class body stream against the shared egress budget.
+
+    Every download response gets its own scheduling slot. With the limiter
+    disabled the original stream is returned untouched.
+    """
+    if not state.scheduler.enabled:
+        return inner
+    return state.scheduler.throttled_stream(
+        "cache", f"cache-{uuid.uuid4().hex}", inner
+    )
 
 
 @app.on_event("startup")
@@ -139,8 +160,10 @@ async def cached_get(resource: str, request: Request) -> Response:
             )
         if entry.status == 200 and entry.blob_id and entry.size is not None:
             return StreamingResponse(
-                stream_blob(
-                    state.storage, entry.blob_id, entry.size
+                _cache_stream(
+                    stream_blob(
+                        state.storage, entry.blob_id, entry.size
+                    )
                 ),
                 status_code=200,
                 headers=_entry_headers(entry),
@@ -195,7 +218,9 @@ async def _build_response(
             raise FetchAborted("304 without a usable stored representation")
         assert refreshed.blob_id and refreshed.size is not None
         return StreamingResponse(
-            stream_blob(state.storage, refreshed.blob_id, refreshed.size),
+            _cache_stream(
+                stream_blob(state.storage, refreshed.blob_id, refreshed.size)
+            ),
             status_code=200,
             headers=_entry_headers(refreshed) | {"X-Cache": "REFRESH-304"},
         )
@@ -221,7 +246,9 @@ async def _build_response(
             await state.coordinator.release(handle)
             pub = local.published_entry
             return StreamingResponse(
-                stream_blob(state.storage, pub.blob_id, pub.size or 0),
+                _cache_stream(
+                    stream_blob(state.storage, pub.blob_id, pub.size or 0)
+                ),
                 status_code=200,
                 headers=_entry_headers(pub),
             )
@@ -248,14 +275,30 @@ async def _guarded_stream(handle: Handle):
     which the client observes as a truncated/failed transfer - exactly the
     required transport failure for an interrupted origin download.
     """
+    inner = stream_handle(handle)
+    if state.scheduler.enabled:
+        # The limiter paces this subscriber; scheduler-induced lag must not
+        # trip the fetch's slow-reader eviction.
+        if handle.kind == "local" and handle.subscriber is not None:
+            handle.subscriber.egress_throttled = True
+        inner = state.scheduler.throttled_stream(
+            "cache", f"cache-{uuid.uuid4().hex}", inner
+        )
     try:
-        async for chunk in stream_handle(handle):
+        async for chunk in inner:
             yield chunk
     finally:
         await state.coordinator.release(handle)
 
 
 # --------------------------------------------------------------- admin API
+@app.get("/admin/egress")
+async def egress() -> Response:
+    """Shared egress scheduler state (same for every web process)."""
+    snapshot = await asyncio.to_thread(state.scheduler.snapshot)
+    return JSONResponse(status_code=200, content=snapshot)
+
+
 @app.post("/admin/purge/{resource:path}")
 async def purge(resource: str) -> Response:
     req_path = "/" + resource

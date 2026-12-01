@@ -16,6 +16,7 @@ cacheproxy/          the shared cache web service
   database.py        SQLite metadata (single durable connection per process)
   coordinator.py     single-flight, cross-process flock, fetch fan-out
   streams.py         byte streaming from blobs and in-flight spools
+  egress.py          shared egress scheduler (one link budget, all processes)
   app.py             FastAPI routes (cache + admin)
   http_utils.py      Accept-Language normalization, Vary/max-age parsing
 origin_server/       independent, fault-injectable origin used for testing
@@ -209,3 +210,77 @@ locks/sha-<hash>.lock  one preparation per distinct body
 refs/<sha256>/*.ref    per-blob reader refs (block GC during a download)
 refs/dl/*.ref          per-process in-flight download markers
 ```
+
+# Shared egress scheduling
+
+The cache channel and the offline install channel usually share one
+physical egress link. During a mass rollout, install downloads would
+otherwise starve day-to-day cache traffic. The shared egress scheduler
+meters the response body bytes that **all** web processes hand to the HTTP
+transport, so that both classes get a guaranteed share while the link is
+busy and each can use the full link while the other has nothing to send.
+
+It is off by default; with it disabled the service behaves exactly as
+before (no scheduling state is even created on disk).
+
+```bash
+export EGRESS_LIMIT_ENABLED=1
+export EGRESS_PERIOD_SECONDS=1.0          # accounting period
+export EGRESS_PERIOD_BYTES=8388608        # link budget: 8 MiB of body/period
+export EGRESS_RELEASE_SHARE=0.7           # 70% reserved for installs, 30% cache
+PROXY_PORT=8080 ./run_proxy.sh            # every process uses the same values
+PROXY_PORT=8081 ./run_proxy.sh
+```
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `EGRESS_LIMIT_ENABLED` | `0` | Master switch. Off (or a non-positive budget) means original behaviour. |
+| `EGRESS_PERIOD_SECONDS` | `1.0` | Accounting period. All processes derive the same period from the wall clock; unused budget never carries over. |
+| `EGRESS_PERIOD_BYTES` | `0` | Maximum body bytes handed to the HTTP transport per period, summed over both classes and all web processes. |
+| `EGRESS_RELEASE_SHARE` | `0.5` | Fraction of the period budget guaranteed to install downloads; the cache gets the remainder. |
+
+Semantics:
+
+* **Charging.** Each response is charged the exact length of every body
+  chunk as it is handed to the HTTP transport: cache hits, bodies still
+  being fetched (each response of a coalesced fetch is charged
+  separately), and install-session Range bodies. Origin-fetch traffic and
+  response headers are free. Charged bytes are never refunded within the
+  period, even if the client disconnects mid-chunk.
+* **Shares and borrowing.** While both classes have sendable body, each is
+  limited to its configured share. A class may exceed its share only while
+  the other shows no demand; a class whose demand arrives (or returns)
+  recovers its full share by the next period at the latest.
+* **Scheduling slots.** The cache schedules per download response;
+  installs schedule per session, so one session's concurrent pickups -
+  even across processes - share a single slot. Slots are served in turn
+  (no queue jumping), every response of a session rotates through the
+  session's slot, and clients waiting on the origin or stuck on a network
+  write hold no slot and block nobody.
+* **Progress.** Grants split at quota boundaries, so the configured
+  shares and the period budget hold exactly; a class that would otherwise
+  get nothing in a period still moves one whole chunk (the overshoot is
+  charged), so every download keeps moving even with a tiny share or a
+  huge chunk. The limiter never truncates a body and never trips the
+  cache's slow-reader eviction.
+* **Failures.** A disconnected client or a SIGKILLed process loses its
+  slots immediately (dead pids are dropped on sight, stale slots are
+  reaped at the next period rollover at the latest); the other processes
+  stream on with the existing transport-failure semantics.
+
+Scheduler state lives in `CACHE_DIR/egress/` (`state.json` mutated under
+an `flock`, like the rest of the cross-process coordination). Inspect it
+from any web process:
+
+```bash
+curl -s http://127.0.0.1:8080/admin/egress
+# {"enabled": true, "period_bytes": 8388608, "allotment": {...},
+#  "period": ..., "spent": {"cache": ..., "release": ...},
+#  "queues": {...}, "history": [...last finalized periods...]}
+```
+
+`tests/test_egress_limit.py` exercises the whole feature end to end over
+two web processes: the per-period total, share borrowing and recovery,
+per-session fairness with concurrent cross-process pickups, and continued
+downloads after one process is killed.
+

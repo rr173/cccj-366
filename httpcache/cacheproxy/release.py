@@ -37,6 +37,7 @@ from dataclasses import dataclass
 import httpx
 
 from .config import Settings
+from .egress import EgressScheduler
 from .release_db import FileSpec, ReleaseDatabase
 from .release_storage import ReleaseStorage
 
@@ -126,10 +127,16 @@ def validate_manifest(raw_files: list[dict]) -> list[FileSpec]:
 
 
 class ReleaseManager:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self, settings: Settings, scheduler: EgressScheduler | None = None
+    ) -> None:
         self.settings = settings
         self.storage = ReleaseStorage(settings.cache_dir)
         self.db = ReleaseDatabase(self.storage.db_path())
+        # Shared egress scheduler; install pickups are charged per session.
+        self.scheduler = (
+            scheduler if scheduler is not None else EgressScheduler.disabled()
+        )
         # Process-level serialization; cross-process serialization is the
         # storage global flock. Every blocking call runs in a worker thread.
         self._lock = asyncio.Lock()
@@ -605,14 +612,31 @@ class ReleaseManager:
                 raise
         return spec, seq
 
-    def stream_blob(self, spec: FileSpec, start: int, end: int):
+    def stream_blob(
+        self,
+        spec: FileSpec,
+        start: int,
+        end: int,
+        session_id: str | None = None,
+    ):
         """Async generator yielding the requested byte span with refs held.
 
         A per-blob reader ref and a process download ref are acquired before
         the first byte and released in ``finally``, so a cut-over/GC sweep
         can never remove the inode while bytes are in flight.
+
+        When the shared egress limiter is enabled the stream is paced against
+        the install class budget under one scheduling slot per install
+        session: concurrent pickups of the same session (even across
+        processes) share a single slot. A pickup that started before its
+        session was closed keeps the session's slot until it completes.
         """
-        return _stream_release_blob(self.storage, spec, start, end)
+        inner = _stream_release_blob(self.storage, spec, start, end)
+        if session_id is not None and self.scheduler.enabled:
+            return self.scheduler.throttled_stream(
+                "release", session_id, inner
+            )
+        return inner
 
     # ===================================================== quota / recovery
     def _preparation_is_live(self, sha: str) -> bool:
@@ -693,17 +717,25 @@ class ReleaseManager:
                 # 2) Atomic-write leftovers from DEAD owners only. A live
                 #    process keeps its .tmp download open and holds the sha
                 #    lock, so an in-progress temp file must survive sweeps.
+                #    A live atomic rename (e.g. the .part marker) completes
+                #    in milliseconds, so a leftover young enough to be
+                #    mid-rename in another process is never reaped either.
                 for name in os.listdir(self.storage.spools_dir):
                     if ".tmp." not in name:
+                        continue
+                    tmp_path = os.path.join(self.storage.spools_dir, name)
+                    try:
+                        age = time.time() - os.path.getmtime(tmp_path)
+                    except FileNotFoundError:
+                        continue
+                    if age < 2.0:
                         continue
                     # Temp names are "<sha>.spool.tmp.<pid>.<uuid>".
                     head = name.split(".spool.tmp.", 1)[0]
                     if self._preparation_is_live(head):
                         continue
                     with contextlib.suppress(FileNotFoundError):
-                        os.unlink(
-                            os.path.join(self.storage.spools_dir, name)
-                        )
+                        os.unlink(tmp_path)
                     # Drop the orphan's owner marker too.
                     if not self._preparation_is_live(head):
                         with contextlib.suppress(FileNotFoundError):

@@ -109,7 +109,7 @@ async def pickup(
             f"bytes {start}-{end}/{spec.size}"
         )
     return StreamingResponse(
-        manager.stream_blob(spec, start, end),
+        manager.stream_blob(spec, start, end, session_id=session_id),
         status_code=status,
         headers=headers,
     )

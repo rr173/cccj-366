@@ -84,6 +84,10 @@ class Subscriber:
         self.offset = 0
         self.done = False
         self.last_progress = time.monotonic()
+        # Set by the app layer when the shared egress limiter paces this
+        # subscriber: scheduler-induced lag must not trip the slow-reader
+        # eviction below. Never set when the limiter is disabled.
+        self.egress_throttled = False
 
     def close(self) -> None:
         self.done = True
@@ -162,9 +166,11 @@ class LocalFetch:
         deadline = loop.time() + self.settings.stall_timeout
         while True:
             # Slow-reader protection: a client that cannot keep up is
-            # abandoned, but the origin download itself is unaffected.
+            # abandoned, but the origin download itself is unaffected. A
+            # subscriber paced by the egress limiter is not slow by choice
+            # and is exempt: the limiter itself must never evict readers.
             lag = self.spool_size - sub.offset
-            if lag > self.settings.max_lag_bytes:
+            if lag > self.settings.max_lag_bytes and not sub.egress_throttled:
                 self.remove_subscriber(sub)
                 raise FetchAborted("client too slow; spool lag limit exceeded")
             async with self._changed:

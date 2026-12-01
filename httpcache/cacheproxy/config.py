@@ -24,6 +24,13 @@ def _env_float(name: str, default: float) -> float:
     return float(raw)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     cache_dir: str
@@ -53,6 +60,22 @@ class Settings:
     release_sweep_interval: float
     # Streaming chunk size for release preparation and install downloads.
     release_chunk_size: int
+    # ---- Shared egress scheduling --------------------------------------
+    # Master switch for the shared egress limiter. When False (or when the
+    # period budget is not positive) every response is streamed exactly as
+    # before, with no scheduling state on disk.
+    egress_enabled: bool
+    # Length of one accounting period in seconds. All web processes derive
+    # the same period index from the wall clock, so they bill against the
+    # same window; unused budget never carries over to the next period.
+    egress_period_seconds: float
+    # Maximum body bytes handed to the HTTP transport per period, summed
+    # over both traffic classes and over all web processes.
+    egress_period_bytes: int
+    # Fraction of the period budget reserved for offline install downloads
+    # (0..1). The ordinary cache gets the remainder. A class may borrow the
+    # other's unused share only while the other has no sendable body.
+    egress_release_share: float
 
     @staticmethod
     def from_env() -> "Settings":
@@ -76,4 +99,8 @@ class Settings:
             release_chunk_size=_env_int(
                 "RELEASE_CHUNK_SIZE", 64 * 1024
             ),
+            egress_enabled=_env_bool("EGRESS_LIMIT_ENABLED", False),
+            egress_period_seconds=_env_float("EGRESS_PERIOD_SECONDS", 1.0),
+            egress_period_bytes=_env_int("EGRESS_PERIOD_BYTES", 0),
+            egress_release_share=_env_float("EGRESS_RELEASE_SHARE", 0.5),
         )

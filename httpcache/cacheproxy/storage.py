@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import json
 import os
+import time
 import uuid
 from contextlib import contextmanager, suppress
 from typing import Iterator
@@ -229,10 +230,18 @@ class Storage:
                         continue
                     self._rmtree(path)
                 continue
-            # Atomic-write leftovers are always orphaned.
+            # Atomic-write leftovers are orphaned once they are old enough
+            # to certainly belong to a dead writer; a live process's atomic
+            # rename completes in milliseconds, so a young .tmp file may
+            # still be mid-rename in another process and must survive.
             if ".tmp." in name:
-                with suppress(FileNotFoundError):
-                    os.unlink(path)
+                try:
+                    age = time.time() - os.path.getmtime(path)
+                except FileNotFoundError:
+                    continue
+                if age >= 2.0:
+                    with suppress(FileNotFoundError):
+                        os.unlink(path)
                 continue
             if name.endswith(".meta.json"):
                 fetch_id = name.split(".", 1)[0]
