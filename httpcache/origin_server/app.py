@@ -50,8 +50,37 @@ GET_HITS: dict[str, int] = {}
 CONTROL_LOCK = asyncio.Lock()
 CHUNK = 8192
 
+# Test-only streaming gate. A release test can arm a one-shot barrier on a
+# path so the next origin GET blocks (after its first chunk) until the test
+# releases it. Releasing makes the gate one-shot: later GETs on the same path
+# stream normally, which lets a release be retried after a process crash.
+# The gate is inert unless armed.
+STREAM_GATE: dict[str, asyncio.Event] = {}
+
+
+def _gate(path: str) -> asyncio.Event | None:
+    return STREAM_GATE.get(path)
+
 
 app = FastAPI(title="Cache Origin Server")
+
+
+@app.post("/control/gate-arm/{resource:path}")
+async def control_gate_arm(resource: str) -> JSONResponse:
+    """Arm a one-shot streaming barrier on this path."""
+    path = "/" + resource
+    STREAM_GATE[path] = asyncio.Event()
+    return JSONResponse({"status": "armed", "path": path})
+
+
+@app.post("/control/gate-release/{resource:path}")
+async def control_gate_release(resource: str) -> JSONResponse:
+    """Release the blocked GET and make the barrier one-shot."""
+    path = "/" + resource
+    event = STREAM_GATE.pop(path, None)
+    if event is not None:
+        event.set()
+    return JSONResponse({"status": "released", "path": path})
 
 
 def _resource(path: str) -> Resource | None:
@@ -68,6 +97,11 @@ async def healthz() -> dict[str, str]:
 async def control_reset() -> dict[str, str]:
     RESOURCES.clear()
     GET_HITS.clear()
+    # Release any armed barriers so a blocked stream never leaks into the
+    # next test or delays process shutdown.
+    for event in STREAM_GATE.values():
+        event.set()
+    STREAM_GATE.clear()
     return {"status": "reset"}
 
 
@@ -203,11 +237,12 @@ async def origin_get(resource: str, request: Request) -> Response:
     # a real under-delivery that the proxy's length validation must reject.
     headers["Content-Length"] = str(len(body))
 
-    if slow_delay or chunk_pause or fail_after is not None:
+    if slow_delay or chunk_pause or fail_after is not None or _gate(path):
 
         async def _faulty_stream():
             if slow_delay:
                 await asyncio.sleep(slow_delay)
+            gate = _gate(path)
             sent = 0
             for i in range(0, len(body), CHUNK):
                 if fail_after is not None and sent >= fail_after:
@@ -219,6 +254,11 @@ async def origin_get(resource: str, request: Request) -> Response:
                 piece = body[i : i + CHUNK]
                 yield piece
                 sent += len(piece)
+                # Block after the first chunk once a test barrier is armed.
+                # Headers and the first bytes are already delivered, so the
+                # release channel's preparation is unambiguously in flight.
+                if gate is not None and sent >= CHUNK:
+                    await gate.wait()
                 if chunk_pause:
                     await asyncio.sleep(chunk_pause)
 

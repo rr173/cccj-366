@@ -29,6 +29,8 @@ from .coordinator import (
 )
 from .database import Database, Entry
 from .http_utils import normalize_lang_key
+from .release import ReleaseManager
+from .release_routes import router as release_router
 from .storage import Storage
 from .streams import stream_blob, stream_handle
 
@@ -84,20 +86,27 @@ class CacheState:
         self.coordinator = Coordinator(
             self.settings, self.storage, self.database, self.client
         )
+        # Offline release channel: separate storage namespace, separate DB,
+        # its own body budget. Ordinary cache paths never touch it.
+        self.release_manager = ReleaseManager(self.settings)
 
 
 state = CacheState()
 app = FastAPI(title="Shared HTTP Cache Proxy")
+app.state.release_manager = state.release_manager
+app.include_router(release_router)
 
 
 @app.on_event("startup")
 async def _startup() -> None:
     await state.coordinator.start()
+    await state.release_manager.start()
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
     await state.coordinator.stop()
+    await state.release_manager.stop()
     await state.client.aclose()
 
 

@@ -40,6 +40,19 @@ class Settings:
     sweep_interval: float
     # Seconds to wait for the origin response headers / connect.
     origin_timeout: float
+    # ---- Offline release channel ----------------------------------------
+    # Independent capacity budget (bytes) for release-channel bodies. The
+    # ordinary cache and all metadata are excluded; identical SHA-256 bodies
+    # count once regardless of how many releases/sessions reference them.
+    release_body_limit: int
+    # Lifetime of an install session after open/last activity. Expired
+    # sessions stop accepting new pickups immediately.
+    release_session_ttl: float
+    # Interval for release-channel sweeps: session expiry, orphaned
+    # preparation reclamation and body garbage collection.
+    release_sweep_interval: float
+    # Streaming chunk size for release preparation and install downloads.
+    release_chunk_size: int
 
     @staticmethod
     def from_env() -> "Settings":
@@ -51,4 +64,16 @@ class Settings:
             poll_interval=_env_float("CACHE_POLL_INTERVAL", 0.02),
             sweep_interval=_env_float("CACHE_SWEEP_INTERVAL", 30.0),
             origin_timeout=_env_float("CACHE_ORIGIN_TIMEOUT", 30.0),
+            release_body_limit=_env_int(
+                "RELEASE_BODY_LIMIT_BYTES", 1024 * 1024 * 1024
+            ),
+            release_session_ttl=_env_float(
+                "RELEASE_SESSION_TTL_SECONDS", 3600.0
+            ),
+            release_sweep_interval=_env_float(
+                "RELEASE_SWEEP_INTERVAL_SECONDS", 10.0
+            ),
+            release_chunk_size=_env_int(
+                "RELEASE_CHUNK_SIZE", 64 * 1024
+            ),
         )
